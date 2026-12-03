@@ -18,7 +18,8 @@ def generate_questions(
     source_text,
     difficulty,
     count,
-    source_type="topic"
+    source_type="topic",
+    progress_callback=None
 ):
     """
     Generate multiple-choice questions using Qwen.
@@ -28,10 +29,14 @@ def generate_questions(
         difficulty: Easy, Medium, or Hard
         count: 5 or 10
         source_type: "topic" or "lesson"
+        progress_callback: Optional callable(percent, message) for status updates
 
     Returns:
         List of validated multiple-choice questions
     """
+
+    if progress_callback:
+        progress_callback(15, "Validating input parameters...")
 
     # ---------------------------------------
     # 3. VALIDATE USER INPUT
@@ -119,7 +124,7 @@ QUESTION REQUIREMENTS:
 1. Generate exactly {count} questions.
 2. Each question must have exactly four choices.
 3. Only one choice must be correct.
-4. Each question must have a short explanation.
+4. Each question must have a concise explanation (maximum 15 words).
 5. Avoid duplicate questions.
 6. Avoid duplicate answer choices.
 7. Match the requested difficulty.
@@ -166,6 +171,9 @@ IMPORTANT:
     # 7. SEND REQUEST TO OLLAMA
     # ---------------------------------------
 
+    if progress_callback:
+        progress_callback(35, f"Generating {count} {difficulty} questions with Qwen...")
+
     response = chat(
         model=MODEL,
         messages=[
@@ -185,7 +193,8 @@ IMPORTANT:
         format="json",
         options={
                 "temperature": 0.2,
-                "num_predict": 1500,
+                "num_ctx": 3036,
+                "num_predict": 1200,
                 "num_thread": 6
         }
     )
@@ -193,6 +202,9 @@ IMPORTANT:
     # ---------------------------------------
     # 8. CONVERT AI RESPONSE TO JSON
     # ---------------------------------------
+
+    if progress_callback:
+        progress_callback(80, "Validating questions, choices, and answers...")
 
     data = json.loads(response.message.content)
 
@@ -310,5 +322,8 @@ IMPORTANT:
     # ---------------------------------------
     # 10. RETURN VALIDATED QUESTIONS
     # ---------------------------------------
+
+    if progress_callback:
+        progress_callback(100, "Questions ready!")
 
     return questions

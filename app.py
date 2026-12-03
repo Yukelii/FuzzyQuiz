@@ -7,6 +7,18 @@ from quiz_engine import evaluate_quiz
 from fuzzy_engine import recommend_difficulty
 
 
+# -------------------- CACHING & GENERATION --------------------
+@st.cache_data(show_spinner=False, ttl=3600)
+def _cached_generate(source_text, difficulty, count, source_type):
+    return generate_questions(source_text, difficulty, count, source_type=source_type)
+
+
+def get_quiz_questions(source_text, difficulty, count, source_type="topic", bypass_cache=False):
+    if bypass_cache:
+        return generate_questions(source_text, difficulty, count, source_type=source_type)
+    return _cached_generate(source_text, difficulty, count, source_type)
+
+
 st.set_page_config(page_title="FuzzyQuiz", layout="centered")
 
 # -------------------- SESSION STATE --------------------
@@ -98,9 +110,21 @@ if st.session_state.page == "setup":
     source_type = "topic"
 
     if source_choice == "Topic":
-        source_text = st.text_input(
-            "Enter a topic", placeholder="Example: Python programming"
-        )
+        topic_col1, topic_col2 = st.columns([1, 1])
+        with topic_col1:
+            main_topic = st.text_input(
+                "Topic", placeholder="e.g. Python, World War II, Cell Biology"
+            )
+        with topic_col2:
+            subtopic = st.text_input(
+                "Focus / Subtopic (Optional)",
+                placeholder="e.g. Functions & Loops, European Theater, Mitosis",
+                help="Narrowing the topic speeds up generation significantly.",
+            )
+        if main_topic.strip() and subtopic.strip():
+            source_text = f"{main_topic.strip()} (Focus: {subtopic.strip()})"
+        else:
+            source_text = main_topic.strip()
     else:
         source_type = "lesson"
         uploaded_file = st.file_uploader(
@@ -119,15 +143,29 @@ if st.session_state.page == "setup":
     with col2:
         count = st.selectbox("Questions", [5, 10])
 
+    bypass_cache = st.checkbox(
+        "Generate fresh questions (bypass cache)",
+        value=False,
+        help="Check this if you want new questions instead of using the cached quiz.",
+    )
+
     if st.button("Generate quiz", type="primary", use_container_width=True):
         if not source_text.strip():
             st.warning("Enter a topic or upload a valid lesson first.")
         else:
             try:
-                with st.spinner("Generating questions. This may take a while..."):
-                    questions = generate_questions(
-                        source_text, difficulty, count, source_type=source_type
+                with st.status("Creating quiz with AI...", expanded=True) as status_box:
+                    st.write("Configuring topic and difficulty settings...")
+                    st.write("Querying local Qwen model...")
+                    questions = get_quiz_questions(
+                        source_text,
+                        difficulty,
+                        count,
+                        source_type=source_type,
+                        bypass_cache=bypass_cache,
                     )
+                    st.write("Validating questions, answer keys, and options...")
+                    status_box.update(label="Quiz ready!", state="complete", expanded=False)
                 start_quiz(questions, source_text, source_type, difficulty, count)
             except Exception as error:
                 st.error(f"Quiz generation failed: {error}")
@@ -207,13 +245,20 @@ elif st.session_state.page == "results":
     if st.button("Generate next quiz", type="primary", use_container_width=True):
         next_difficulty = fuzzy_result["difficulty"]
         try:
-            with st.spinner("Generating your next quiz..."):
-                new_questions = generate_questions(
+            with st.status(
+                f"Generating Round {st.session_state.round_number + 1} ({next_difficulty})...",
+                expanded=True,
+            ) as status_box:
+                st.write(f"Preparing material for {next_difficulty} difficulty...")
+                st.write("Generating new questions with Qwen...")
+                new_questions = get_quiz_questions(
                     st.session_state.source_text,
                     next_difficulty,
                     st.session_state.count,
                     source_type=st.session_state.source_type,
                 )
+                st.write("Round questions verified and ready!")
+                status_box.update(label="Next quiz ready!", state="complete", expanded=False)
             start_quiz(
                 new_questions,
                 st.session_state.source_text,
