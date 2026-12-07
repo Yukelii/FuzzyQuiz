@@ -18,7 +18,15 @@ from quiz_engine import (
     type_of,
     type_to_key,
 )
-from fuzzy_engine import recommend_difficulty
+from fuzzy_engine import explain_difficulty, recommend_difficulty
+from fuzzy_charts import (
+    accuracy_chart,
+    aggregation_chart,
+    band_chart,
+    clipped_chart,
+    response_time_chart,
+    rule_chart,
+)
 
 
 # -------------------- CACHING & GENERATION --------------------
@@ -72,6 +80,7 @@ defaults = {
     "count": 5,
     "question_type": MIXED,
     "round_number": 1,
+    "show_fuzzy": False,
 }
 
 for key, value in defaults.items():
@@ -107,6 +116,7 @@ def start_quiz(
     st.session_state.question_start = None
     st.session_state.result = None
     st.session_state.fuzzy_result = None
+    st.session_state.show_fuzzy = False
     st.session_state.page = "quiz"
     st.rerun()
 
@@ -229,6 +239,25 @@ def answer_is_empty(question_type, answer):
     if question_type == MATCHING:
         return answer is None or any(pick is None for pick in answer)
     return answer is None
+
+
+# -------------------- CHART HELPERS --------------------
+def _show_chart(png_bytes):
+    """Show one chart picture on the page."""
+
+    st.image(png_bytes, use_container_width=True)
+
+
+def _download(label, png_bytes, file_stem):
+    """One download button handing out the very same picture."""
+
+    st.download_button(
+        f"Download {label} (PNG)",
+        data=png_bytes,
+        file_name=f"{file_stem}.png",
+        mime="image/png",
+        key=f"dl_{file_stem}",
+    )
 
 
 # -------------------- HEADER --------------------
@@ -384,6 +413,124 @@ elif st.session_state.page == "results":
     st.divider()
     st.subheader("Recommended next difficulty")
     st.success(fuzzy_result["difficulty"])
+
+    # ---------- FUZZY WORKING ----------
+    if st.button(
+        "Show the fuzzy working",
+        use_container_width=True,
+        help="See how accuracy and response time produced this recommendation.",
+    ):
+        st.session_state.show_fuzzy = not st.session_state.get(
+            "show_fuzzy", False
+        )
+
+    if st.session_state.get("show_fuzzy", False):
+        steps = explain_difficulty(
+            result["accuracy"], result["average_time"]
+        )
+
+        cap_note = (
+            " (capped at 60s)" if steps["time_was_capped"] else ""
+        )
+
+        st.info(
+            f"Accuracy {steps['accuracy']:.1f}% and average time "
+            f"{steps['capped_time']:.1f}s{cap_note} gave a fuzzy score of "
+            f"{steps['defuzzified']:.2f} / 100, which falls in the "
+            f"**{steps['band']}** band."
+        )
+
+        # --- Step 1: the two inputs ---
+        st.markdown("#### Step 1 - The two inputs")
+        input_col1, input_col2, input_col3 = st.columns(3)
+        input_col1.metric("Accuracy", f"{steps['accuracy']:.1f}%")
+        input_col2.metric("Avg. time", f"{steps['average_time']:.1f}s")
+        input_col3.metric("Used for time", f"{steps['capped_time']:.1f}s")
+
+        # --- Step 2: accuracy fuzzification ---
+        st.markdown("#### Step 2 - Fuzzification: accuracy")
+        png = accuracy_chart(steps)
+        _show_chart(png)
+        _download("accuracy chart", png, "accuracy-membership")
+
+        # --- Step 3: response-time fuzzification ---
+        st.markdown("#### Step 3 - Fuzzification: response time")
+        png = response_time_chart(steps)
+        _show_chart(png)
+        _download("response-time chart", png, "time-membership")
+
+        # --- Step 4: the degrees themselves ---
+        st.markdown("#### Step 4 - Membership degrees")
+        st.caption(
+            "Each input belongs to its three sets by these amounts. "
+            "1.00 is a full member, 0.00 is no membership at all."
+        )
+
+        st.table(
+            [
+                {
+                    "Input": "Accuracy",
+                    "Value": f"{steps['accuracy']:.1f}%",
+                    "Low": f"{steps['accuracy_membership']['low']:.2f}",
+                    "Medium": f"{steps['accuracy_membership']['medium']:.2f}",
+                    "High": f"{steps['accuracy_membership']['high']:.2f}",
+                },
+                {
+                    "Input": "Response time",
+                    "Value": f"{steps['capped_time']:.1f}s",
+                    "Low": f"{steps['time_membership']['fast']:.2f}",
+                    "Medium": f"{steps['time_membership']['moderate']:.2f}",
+                    "High": f"{steps['time_membership']['slow']:.2f}",
+                },
+            ]
+        )
+        st.caption(
+            "For response time the sets are named Fast / Moderate / Slow, "
+            "shown in the columns above from left to right."
+        )
+
+        # --- Step 5: rules ---
+        st.markdown("#### Step 5 - The nine rules")
+        png = rule_chart(steps)
+        _show_chart(png)
+        _download("rule chart", png, "rule-strength")
+
+        st.table(
+            [
+                {
+                    "Rule": f"R{rule['number']}",
+                    "If accuracy is": rule["accuracy_term"],
+                    "and time is": rule["time_term"],
+                    "then difficulty is": rule["output_term"],
+                    "Strength": f"{rule['strength']:.2f}",
+                }
+                for rule in steps["rules"]
+            ]
+        )
+
+        # --- Step 6: clipping ---
+        st.markdown("#### Step 6 - Clipping the output sets")
+        png = clipped_chart(steps)
+        _show_chart(png)
+        _download("clipped chart", png, "output-clipped")
+
+        # --- Step 7: aggregation and centroid ---
+        st.markdown("#### Step 7 - Aggregation and defuzzification")
+        png = aggregation_chart(steps)
+        _show_chart(png)
+        _download("aggregation chart", png, "aggregation-centroid")
+
+        # --- Step 8: the band ---
+        st.markdown("#### Step 8 - The recommended band")
+        png = band_chart(steps)
+        _show_chart(png)
+        _download("band chart", png, "difficulty-band")
+
+        st.caption(
+            "Under 40 is Easy, 40 to 60 is Medium, above 60 is Hard."
+        )
+
+    st.divider()
 
     st.subheader("Answer review")
     for i, review in enumerate(result["answer_review"], start=1):
