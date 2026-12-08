@@ -1,4 +1,6 @@
 
+import math
+
 import numpy as np
 import skfuzzy as fuzz
 from skfuzzy import control as ctrl
@@ -70,47 +72,7 @@ difficulty["hard"] = fuzz.trapmf(
 
 # STEP 5: Create Mamdani fuzzy rules
 
-rules = [
-    ctrl.Rule(
-        accuracy["low"] & response_time["fast"],
-        difficulty["easy"]
-    ),
-    ctrl.Rule(
-        accuracy["low"] & response_time["moderate"],
-        difficulty["easy"]
-    ),
-    ctrl.Rule(
-        accuracy["low"] & response_time["slow"],
-        difficulty["easy"]
-    ),
-    ctrl.Rule(
-        accuracy["medium"] & response_time["fast"],
-        difficulty["medium"]
-    ),
-    ctrl.Rule(
-        accuracy["medium"] & response_time["moderate"],
-        difficulty["medium"]
-    ),
-    ctrl.Rule(
-        accuracy["medium"] & response_time["slow"],
-        difficulty["easy"]
-    ),
-    ctrl.Rule(
-        accuracy["high"] & response_time["fast"],
-        difficulty["hard"]
-    ),
-    ctrl.Rule(
-        accuracy["high"] & response_time["moderate"],
-        difficulty["hard"]
-    ),
-    ctrl.Rule(
-        accuracy["high"] & response_time["slow"],
-        difficulty["medium"]
-    )
-]
-
-
-# The rule table above, spelled out as plain data so the app can show it
+# The rule table drives both inference and the explanation.
 RULE_SPECS = [
     ("low", "fast", "easy"),
     ("low", "moderate", "easy"),
@@ -123,13 +85,6 @@ RULE_SPECS = [
     ("high", "slow", "medium"),
 ]
 
-
-# STEP 6: Build the fuzzy control system
-
-fuzzy_system = ctrl.ControlSystem(rules)
-
-
-# STEP 7: Helpers
 
 ACCURACY_TERMS = ["low", "medium", "high"]
 TIME_TERMS = ["fast", "moderate", "slow"]
@@ -155,9 +110,9 @@ def _check_inputs(accuracy_value, avg_time):
             "Accuracy must be between 0 and 100."
         )
 
-    if avg_time < 0:
+    if not math.isfinite(avg_time) or avg_time < 0:
         raise ValueError(
-            "Response time cannot be negative."
+            "Response time must be finite and nonnegative."
         )
 
 
@@ -178,7 +133,7 @@ def membership_degrees(accuracy_value, avg_time):
     time_membership = {
         term: float(
             fuzz.interp_membership(
-                response_time.universe, response_time[term].mf, avg_time
+                response_time.universe, response_time[term].mf, min(avg_time, 60)
             )
         )
         for term in TIME_TERMS
@@ -217,33 +172,44 @@ def rule_strengths(accuracy_value, avg_time):
     return firing
 
 
-def output_sets(accuracy_value, avg_time):
-    """Clipped (min) and aggregated (max) output shapes."""
+def _output_strengths(accuracy_value, avg_time):
+    term_strength = dict.fromkeys(OUTPUT_TERMS, 0.0)
+    for rule in rule_strengths(accuracy_value, avg_time):
+        term = rule["output_term"]
+        term_strength[term] = max(term_strength[term], rule["strength"])
+    return term_strength
 
-    firing = rule_strengths(accuracy_value, avg_time)
 
-    # Each output set keeps the strongest rule that points at it
-    term_strength = {term: 0.0 for term in OUTPUT_TERMS}
-
-    for rule in firing:
-        term_strength[rule["output_term"]] = max(
-            term_strength[rule["output_term"]],
-            rule["strength"],
-        )
-
+def _clip_output(term_strength, universe):
     clipped = {
-        term: np.fmin(
-            term_strength[term], difficulty[term].mf
+        term: np.minimum(
+            strength,
+            fuzz.interp_membership(difficulty.universe, difficulty[term].mf, universe),
         )
-        for term in OUTPUT_TERMS
+        for term, strength in term_strength.items()
     }
+    return clipped, np.maximum.reduce(list(clipped.values()))
 
-    aggregated = np.fmax(
-        clipped["easy"],
-        np.fmax(clipped["medium"], clipped["hard"]),
-    )
 
-    return term_strength, clipped, aggregated
+def output_sets(accuracy_value, avg_time):
+    """Clipped and aggregated memberships on the original integer grid."""
+    strengths = _output_strengths(accuracy_value, avg_time)
+    clipped, aggregated = _clip_output(strengths, difficulty.universe)
+    return strengths, clipped, aggregated
+
+
+def output_curves(accuracy_value, avg_time):
+    """Include clipping breakpoints for inference and the output charts."""
+    strengths = _output_strengths(accuracy_value, avg_time)
+    base = difficulty.universe
+    cut_points = [
+        point
+        for term, strength in strengths.items()
+        for point in fuzz.interp_universe(base, difficulty[term].mf, strength)
+    ]
+    universe = np.union1d(base, cut_points)
+    clipped, aggregated = _clip_output(strengths, universe)
+    return universe, strengths, clipped, aggregated
 
 
 def explain_difficulty(accuracy_value, avg_time):
@@ -253,36 +219,11 @@ def explain_difficulty(accuracy_value, avg_time):
 
     capped_time = min(avg_time, 60)
 
-    simulation = ctrl.ControlSystemSimulation(
-        fuzzy_system
-    )
-
-    simulation.input["accuracy"] = accuracy_value
-    simulation.input["response_time"] = capped_time
-
-    simulation.compute()
-
-    fuzzy_score = float(
-        simulation.output["difficulty"]
-    )
+    fuzzy_score = _infer_score(accuracy_value, capped_time)
 
     accuracy_membership, time_membership = membership_degrees(
         accuracy_value, capped_time
     )
-
-    term_strength, clipped, aggregated = output_sets(
-        accuracy_value, capped_time
-    )
-
-    # Weighted average of the aggregated shape, i.e. the centroid
-    total_area = float(np.sum(aggregated))
-
-    if total_area > 0:
-        centroid = float(
-            np.sum(difficulty.universe * aggregated) / total_area
-        )
-    else:
-        centroid = 0.0
 
     return {
         "accuracy": float(accuracy_value),
@@ -293,7 +234,7 @@ def explain_difficulty(accuracy_value, avg_time):
         "time_membership": time_membership,
         "rules": rule_strengths(accuracy_value, capped_time),
         "defuzzified": fuzzy_score,
-        "centroid": round(centroid, 4),
+        "centroid": fuzzy_score,
         "band": difficulty_band(fuzzy_score),
         "band_cutoffs": (BAND_CUTOFF_EASY, BAND_CUTOFF_MEDIUM),
     }
@@ -308,18 +249,7 @@ def recommend_difficulty(accuracy_value, avg_time):
     # Values above 60 seconds are treated as 60
     avg_time = min(avg_time, 60)
 
-    simulation = ctrl.ControlSystemSimulation(
-        fuzzy_system
-    )
-
-    simulation.input["accuracy"] = accuracy_value
-    simulation.input["response_time"] = avg_time
-
-    simulation.compute()
-
-    fuzzy_score = float(
-        simulation.output["difficulty"]
-    )
+    fuzzy_score = _infer_score(accuracy_value, avg_time)
 
     # Convert numerical output to difficulty
     recommended = difficulty_band(fuzzy_score)
@@ -330,3 +260,8 @@ def recommend_difficulty(accuracy_value, avg_time):
         "accuracy": round(accuracy_value, 2),
         "average_time": round(avg_time, 2)
     }
+
+
+def _infer_score(accuracy_value, capped_time):
+    universe, _, _, aggregated = output_curves(accuracy_value, capped_time)
+    return float(fuzz.defuzz(universe, aggregated, "centroid"))

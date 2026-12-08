@@ -1,46 +1,28 @@
+import os
+import unittest
 
-from ai_generator import generate_questions
-from quiz_engine import evaluate_quiz
+from ai_generator import QuizReviewError, generate_questions
 from fuzzy_engine import recommend_difficulty
+from quiz_engine import ALL_TYPES, evaluate_quiz
 
-print("Generating questions...")
 
-questions = generate_questions(
-    "Python Programming",
-    "Easy",
-    5
+@unittest.skipUnless(
+    __name__ == "__main__" or os.getenv("FUZZYQUIZ_LIVE_TESTS") == "1",
+    "Requires a running Ollama model",
 )
+class LiveQuizIntegrationTests(unittest.TestCase):
+    def test_generates_and_grades_a_mixed_quiz(self):
+        settings = ("Python", "Easy", 5)
+        try:
+            questions = generate_questions(*settings, topic_focus="loops")
+        except QuizReviewError as error:
+            questions = generate_questions(*settings, topic_focus="loops", review_feedback=str(error))
 
-print(f"Generated {len(questions)} questions.")
+        self.assertEqual([question["type"] for question in questions], ALL_TYPES + ALL_TYPES[:1])
+        result = evaluate_quiz(questions, [question["answer"] for question in questions], [15] * 5)
+        self.assertEqual((result["score"], result["total_questions"]), (5, 5))
+        self.assertEqual(recommend_difficulty(result["accuracy"], result["average_time"])["difficulty"], "Hard")
 
-# Simulated student answers
-# Uses the first option for every question
-answers = [0] * len(questions)
 
-# Simulated response times in seconds
-response_times = [10, 12, 15, 11, 14]
-
-result = evaluate_quiz(
-    questions,
-    answers,
-    response_times
-)
-
-recommendation = recommend_difficulty(
-    result["accuracy"],
-    result["average_time"]
-)
-
-print("\nQUIZ RESULTS")
-print("-----------------------")
-print(f"Score: {result['score']}/{result['total_questions']}")
-print(f"Accuracy: {result['accuracy']}%")
-print(f"Average Time: {result['average_time']} seconds")
-
-print("\nFUZZY RECOMMENDATION")
-print("-----------------------")
-print(f"Next Difficulty: {recommendation['difficulty']}")
-print(f"Fuzzy Score: {recommendation['fuzzy_score']}")
-
-print("\nIntegration test completed!")
-
+if __name__ == "__main__":
+    unittest.main()

@@ -1,4 +1,5 @@
 import re
+import unicodedata
 
 
 # ---------------------------------------
@@ -112,14 +113,6 @@ def matching_columns(question):
     return lefts, rights, list(range(len(lefts)))
 
 
-def max_points(question):
-    """How many points one question is worth."""
-    if type_of(question) == MATCHING:
-        left_items, _, _ = matching_columns(question)
-        return len(left_items)
-    return 1
-
-
 # ---------------------------------------
 # 2. TEXT COMPARISON HELPERS
 # ---------------------------------------
@@ -129,12 +122,12 @@ LEADING_ARTICLES = {"a", "an", "the"}
 
 def normalize_text(value):
     """
-    Loose form of a written answer: case, punctuation, spacing and a
-    leading "a/an/the" are ignored, so a real answer still counts.
+    Normalize case and spacing while preserving symbols inside answers.
+    Allow a trailing period and a leading English article.
     """
 
-    text = str(value).casefold()
-    text = re.sub(r"[^\w\s]", " ", text)
+    text = unicodedata.normalize("NFKC", str(value)).casefold()
+    text = text.strip().rstrip(".")
     text = re.sub(r"\s+", " ", text).strip()
 
     words = text.split(" ")
@@ -174,11 +167,11 @@ def describe_answer(question, value):
             left = left_items[i] if i < len(left_items) else "?"
 
             if chosen is None:
-                lines.append(f"{chr(65 + i)}. {left} - no answer")
+                lines.append(f"{i + 1}. {left} - no answer")
             else:
                 letter = chr(65 + chosen)
                 right = right_options[chosen] if chosen < len(right_options) else "?"
-                lines.append(f"{chr(65 + i)}. {left} - {letter}. {right}")
+                lines.append(f"{i + 1}. {left} - {letter}. {right}")
 
         return lines or ["Skipped"]
 
@@ -206,7 +199,8 @@ def check_multiple_choice(question, student_answer):
     ):
         raise ValueError("Invalid student answer.")
 
-    return student_answer == correct_answer, 1
+    is_correct = student_answer == correct_answer
+    return is_correct, int(is_correct)
 
 
 def check_true_or_false(question, student_answer):
@@ -220,13 +214,13 @@ def check_true_or_false(question, student_answer):
     if student_answer is not None and type(student_answer) is not bool:
         raise ValueError("Invalid student answer.")
 
-    return student_answer is correct_answer, 1
+    is_correct = student_answer is correct_answer
+    return is_correct, int(is_correct)
 
 
 def check_matching(question, student_answer):
     """
-    One point per correctly matched pair. Returns (is_correct, points),
-    where is_correct means every pair was right.
+    Award one point when every pair is correct.
     """
 
     left_items, right_options, correct_answer = matching_columns(question)
@@ -248,6 +242,9 @@ def check_matching(question, student_answer):
     for item in correct_answer:
         if type(item) is not int or item not in range(total):
             raise ValueError("Invalid matching answer key.")
+
+    if len(set(correct_answer)) != total:
+        raise ValueError("Matching answer key repeats a choice.")
 
     if student_answer is None:
         return False, 0
@@ -271,7 +268,8 @@ def check_matching(question, student_answer):
         if chosen == correct:
             earned += 1
 
-    return earned == total, earned
+    is_correct = earned == total
+    return is_correct, int(is_correct)
 
 
 def check_identification(question, student_answer):
@@ -294,15 +292,17 @@ def check_identification(question, student_answer):
             accepted_keys.add(normalize_text(extra))
 
     if student_answer is None:
-        return False, 1
+        return False, 0
 
     if not isinstance(student_answer, str):
         raise ValueError("Invalid student answer.")
 
     if not student_answer.strip():
-        return False, 1
+        return False, 0
 
-    return normalize_text(student_answer) in accepted_keys, 1
+    normalized_answer = normalize_text(student_answer)
+    is_correct = bool(normalized_answer) and normalized_answer in accepted_keys
+    return is_correct, int(is_correct)
 
 
 CHECKERS = {
@@ -325,8 +325,7 @@ def evaluate_quiz(questions, answers, response_times):
     answers: One answer per question (int, bool, list or text)
     response_times: List of seconds per question
 
-    A multiple-choice, True/False or Identification question is worth
-    one point, and each matching pair is worth one point.
+    Each question is worth one point. Matching requires all pairs to be correct.
     """
 
     if not questions:
@@ -343,7 +342,6 @@ def evaluate_quiz(questions, answers, response_times):
         )
 
     scored_points = 0
-    total_points = 0
     answer_review = []
 
     for i, question in enumerate(questions):
@@ -362,19 +360,19 @@ def evaluate_quiz(questions, answers, response_times):
         checker = CHECKERS[question_type]
 
         is_correct, earned = checker(question, student_answer)
-        question_points = max_points(question)
-
         scored_points += earned
-        total_points += question_points
 
         answer_review.append({
             "question": question["question"],
             "type": question_type,
             "student_answer": student_answer,
-            "correct_answer": question["answer"],
+            "correct_answer": (
+                matching_columns(question)[2] if question_type == MATCHING
+                else question["answer"]
+            ),
             "is_correct": is_correct,
             "points": earned,
-            "max_points": question_points,
+            "max_points": 1,
             "time_taken": round(time_taken, 2),
             "explanation": question["explanation"]
         })
@@ -382,7 +380,7 @@ def evaluate_quiz(questions, answers, response_times):
     question_count = len(questions)
 
     accuracy = (
-        scored_points / total_points
+        scored_points / question_count
     ) * 100
 
     average_time = (
@@ -391,7 +389,7 @@ def evaluate_quiz(questions, answers, response_times):
 
     return {
         "score": scored_points,
-        "total_questions": total_points,
+        "total_questions": question_count,
         "question_count": question_count,
         "accuracy": round(accuracy, 2),
         "average_time": round(average_time, 2),

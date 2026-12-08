@@ -1,7 +1,9 @@
 
+from io import BytesIO
+
 import pymupdf
 from docx import Document
-from io import BytesIO
+from docx.table import Table
 
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 MAX_TEXT_LENGTH = 30000
@@ -34,16 +36,13 @@ def extract_text(uploaded_file):
     elif filename.endswith(".docx"):
         document = Document(BytesIO(file_bytes))
 
-        text = "\n".join(
-            paragraph.text
-            for paragraph in document.paragraphs
-        )
-
-        # Include text from tables
-        for table in document.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    text += "\n" + cell.text
+        blocks = []
+        for block in document.iter_inner_content():
+            if isinstance(block, Table):
+                blocks.extend(cell.text for row in block.rows for cell in row.cells)
+            else:
+                blocks.append(block.text)
+        text = "\n".join(blocks)
 
     elif filename.endswith(".txt"):
         try:
@@ -61,6 +60,10 @@ def extract_text(uploaded_file):
     text = text.strip()
 
     if not text:
+        if filename.endswith(".pdf"):
+            raise ValueError(
+                "This PDF has no selectable text. Apply OCR or upload a DOCX or TXT version."
+            )
         raise ValueError(
             "No readable text found in the file."
         )

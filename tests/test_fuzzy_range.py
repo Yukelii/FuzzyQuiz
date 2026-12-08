@@ -1,34 +1,22 @@
+import math
+import unittest
 
-from fuzzy_engine import recommend_difficulty
+from fuzzy_engine import explain_difficulty, recommend_difficulty
 
-errors = []
 
-for accuracy in range(0, 101, 5):
-    for seconds in range(0, 61, 5):
+class FuzzyRangeTests(unittest.TestCase):
+    def test_recommendation_matches_explanation_on_input_grid(self):
+        for accuracy in range(0, 101, 5):
+            for seconds in range(0, 61, 5):
+                with self.subTest(accuracy=accuracy, seconds=seconds):
+                    result = recommend_difficulty(accuracy, seconds)
+                    explanation = explain_difficulty(accuracy, seconds)
+                    self.assertIn(result["difficulty"], ("Easy", "Medium", "Hard"))
+                    self.assertEqual(result["difficulty"], explanation["band"])
+                    score = explanation["defuzzified"]
+                    self.assertTrue(math.isfinite(score) and 0 <= score <= 100)
+                    self.assertEqual(result["fuzzy_score"], round(score, 2))
 
-        try:
-            result = recommend_difficulty(
-                accuracy,
-                seconds
-            )
 
-            if result["difficulty"] not in [
-                "Easy", "Medium", "Hard"
-            ]:
-                errors.append((accuracy, seconds))
-
-        except Exception as error:
-            errors.append(
-                (accuracy, seconds, str(error))
-            )
-
-print("FUZZY RANGE TEST")
-print("-------------------------")
-print("Test cases:", 21 * 13)
-print("Errors:", len(errors))
-
-if errors:
-    for error in errors[:20]:
-        print(error)
-else:
-    print("All tested combinations passed!")
+if __name__ == "__main__":
+    unittest.main()

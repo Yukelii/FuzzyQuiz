@@ -1,7 +1,11 @@
+import logging
 import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from queue import Empty, SimpleQueue
+from threading import Event
 import streamlit as st
 
-from ai_generator import generate_questions
+from ai_generator import InvalidTopicError, QuizReviewError, generate_questions, validate_topic
 from file_processor import extract_text
 from quiz_engine import (
     ALL_TYPES,
@@ -29,37 +33,122 @@ from fuzzy_charts import (
 )
 
 
-# -------------------- CACHING & GENERATION --------------------
-@st.cache_data(show_spinner=False, ttl=3600)
-def _cached_generate(source_text, difficulty, count, source_type, question_type):
-    return generate_questions(
-        source_text,
-        difficulty,
-        count,
-        source_type=source_type,
-        question_type=question_type,
-    )
+@st.cache_resource
+def generation_workers():
+    return ThreadPoolExecutor(max_workers=4, thread_name_prefix="quiz-generator")
 
 
-def get_quiz_questions(
-    source_text,
-    difficulty,
-    count,
-    source_type="topic",
-    question_type=MIXED,
-    bypass_cache=False,
+QUIZ_CACHE_TTL = 3600
+QUIZ_CACHE_LIMIT = 16
+
+
+def quiz_cache():
+    cache = st.session_state.setdefault("reviewed_quizzes", {})
+    cutoff = time.monotonic() - QUIZ_CACHE_TTL
+    for settings, (created, _) in list(cache.items()):
+        if created < cutoff:
+            del cache[settings]
+    return cache
+
+
+def generate_with_retry(
+    source_text, source_type, difficulty, count, question_type, topic_focus, cancel_event, updates,
 ):
-    if bypass_cache:
-        return generate_questions(
-            source_text,
-            difficulty,
-            count,
-            source_type=source_type,
-            question_type=question_type,
+    feedback = ""
+    for attempt in range(2):
+        if cancel_event.is_set():
+            raise CancelledError()
+        try:
+            return generate_questions(
+                source_text, difficulty, count, source_type=source_type,
+                question_type=question_type, cancel_event=cancel_event, topic_focus=topic_focus,
+                review_feedback=feedback, progress_callback=lambda _, msg: updates.put(msg),
+            )
+        except InvalidTopicError:
+            raise
+        except ValueError as error:
+            if attempt == 1:
+                raise
+            if isinstance(error, QuizReviewError):
+                feedback = str(error)
+
+
+def begin_generation(
+    source_text, source_type, difficulty, count, question_type,
+    topic_focus="", round_number=1, fresh=False,
+):
+    settings = (source_text, source_type, difficulty, count, question_type, topic_focus)
+    st.session_state.generation_notice = None
+    if round_number == 1 and not fresh:
+        cached = quiz_cache().get(settings)
+        if cached is not None:
+            start_quiz(cached[1], *settings)
+
+    cancel_event = Event()
+    updates = SimpleQueue()
+    future = generation_workers().submit(generate_with_retry, *settings, cancel_event, updates)
+    st.session_state.generation = (future, cancel_event, settings, round_number, updates)
+    st.session_state.generation_progress = "Starting the quiz request?"
+    st.rerun()
+
+
+@st.fragment(run_every=0.4)
+def generation_status():
+    future, cancel_event, settings, round_number, updates = st.session_state.generation
+    while True:
+        try:
+            st.session_state.generation_progress = updates.get_nowait()
+        except Empty:
+            break
+    if not cancel_event.is_set():
+        st.info(f"Creating {settings[3]} {settings[2].lower()} questions")
+        st.caption(st.session_state.generation_progress)
+        if st.button("Cancel generation"):
+            cancel_event.set()
+            future.cancel()
+
+    if not future.done():
+        if cancel_event.is_set():
+            st.info("Stopping the current request?")
+        return
+
+    st.session_state.generation = None
+    if cancel_event.is_set():
+        st.session_state.generation_notice = ("info", "Generation canceled. You can edit your choices and try again.")
+        st.rerun()
+
+    try:
+        questions = future.result()
+    except InvalidTopicError as error:
+        st.session_state.generation_notice = ("error", str(error))
+        st.rerun()
+    except QuizReviewError:
+        logging.exception("Generated quiz failed content review after retry")
+        st.session_state.generation_notice = (
+            "error", "The quiz did not pass the question review after two attempts. Try narrowing the topic or choosing a shorter lesson.",
         )
-    return _cached_generate(
-        source_text, difficulty, count, source_type, question_type
-    )
+        st.rerun()
+    except ValueError:
+        logging.exception("Quiz validation failed after retry")
+        st.session_state.generation_notice = (
+            "error", "The model returned an incomplete or invalid quiz twice. Try a narrower topic or a shorter lesson.",
+        )
+        st.rerun()
+    except Exception:
+        logging.exception("Quiz generation failed")
+        st.session_state.generation_notice = (
+            "error", "Could not create the quiz. Check that Ollama is running and the configured model is installed.",
+        )
+        st.rerun()
+
+    if round_number == 1:
+        cache = quiz_cache()
+        cache.pop(settings, None)
+        if len(cache) >= QUIZ_CACHE_LIMIT:
+            del cache[next(iter(cache))]
+        cache[settings] = (time.monotonic(), questions)
+
+    start_quiz(questions, *settings, round_number)
 
 
 st.set_page_config(page_title="FuzzyQuiz", layout="centered")
@@ -76,11 +165,17 @@ defaults = {
     "fuzzy_result": None,
     "source_text": "",
     "source_type": "topic",
+    "topic_focus": "",
     "difficulty": "Easy",
     "count": 5,
     "question_type": MIXED,
     "round_number": 1,
     "show_fuzzy": False,
+    "restart_pending": False,
+    "generation": None,
+    "generation_notice": None,
+    "generation_progress": "",
+    "setup_draft": None,
 }
 
 for key, value in defaults.items():
@@ -101,11 +196,14 @@ def start_quiz(
     difficulty,
     count,
     question_type=MIXED,
+    topic_focus="",
     round_number=1,
 ):
+    st.session_state.setup_draft = None
     st.session_state.questions = questions
     st.session_state.source_text = source_text
     st.session_state.source_type = source_type
+    st.session_state.topic_focus = topic_focus
     st.session_state.difficulty = difficulty
     st.session_state.count = count
     st.session_state.question_type = question_type
@@ -125,22 +223,26 @@ def submit_answer(student_answer):
     index = st.session_state.question_index
     elapsed = time.perf_counter() - st.session_state.question_start
 
-    st.session_state.answers.append(student_answer)
-    st.session_state.response_times.append(elapsed)
+    answers = [*st.session_state.answers, student_answer]
+    times = [*st.session_state.response_times, elapsed]
 
     if index + 1 < len(st.session_state.questions):
+        st.session_state.answers = answers
+        st.session_state.response_times = times
         st.session_state.question_index += 1
         st.session_state.question_start = None
         st.rerun()
     else:
         result = evaluate_quiz(
             st.session_state.questions,
-            st.session_state.answers,
-            st.session_state.response_times,
+            answers,
+            times,
         )
         fuzzy_result = recommend_difficulty(
             result["accuracy"], result["average_time"]
         )
+        st.session_state.answers = answers
+        st.session_state.response_times = times
         st.session_state.result = result
         st.session_state.fuzzy_result = fuzzy_result
         st.session_state.page = "results"
@@ -150,7 +252,7 @@ def submit_answer(student_answer):
 # -------------------- ANSWER WIDGETS PER TYPE --------------------
 
 def multiple_choice_answer(question):
-    """One radio button per choice. Returns (answer, submitted)."""
+    """One radio button per choice. Returns the selected answer."""
 
     options = question["options"]
 
@@ -162,11 +264,11 @@ def multiple_choice_answer(question):
         key=_widget_key("mc"),
     )
 
-    return answer, False
+    return answer
 
 
 def true_or_false_answer(question):
-    """True / False buttons. Returns (answer, submitted)."""
+    """True / False buttons. Returns the selected answer."""
 
     choice = st.radio(
         "Select your answer",
@@ -177,39 +279,30 @@ def true_or_false_answer(question):
         key=_widget_key("tf"),
     )
 
-    return choice, False
+    return choice
 
 
 def matching_answer(question):
-    """One letter picker per item. Returns (answer, submitted)."""
-
+    """Show one dropdown per matching item."""
     left_items, right_options, _ = matching_columns(question)
+    choices = [f"{chr(65 + i)}. {option}" for i, option in enumerate(right_options)]
 
-    letters = [
-        f"{chr(65 + i)}. {option}"
-        for i, option in enumerate(right_options)
-    ]
-
-    st.caption("Pick the letter that matches each item.")
-
-    picks = []
-
-    for i, left in enumerate(left_items):
-        picked = st.selectbox(
-            f"{chr(65 + i)}. {left}",
-            options=range(len(right_options)),
-            format_func=lambda index: letters[index],
+    st.caption("Choose one option for each item. Use each option once.")
+    return [
+        st.selectbox(
+            f"{i + 1}. {item}",
+            options=range(len(choices)),
+            format_func=choices.__getitem__,
             index=None,
-            placeholder="Choose a letter",
+            placeholder="Choose a match",
             key=_widget_key(f"match_{i}"),
         )
-        picks.append(picked)
-
-    return picks, False
+        for i, item in enumerate(left_items)
+    ]
 
 
 def identification_answer(question):
-    """One text box. Returns (answer, submitted)."""
+    """One text box. Returns the selected answer."""
 
     typed = st.text_input(
         "Type your answer",
@@ -217,7 +310,7 @@ def identification_answer(question):
         key=_widget_key("id"),
     )
 
-    return (typed.strip() or None), False
+    return typed.strip() or None
 
 
 def _widget_key(suffix):
@@ -245,7 +338,7 @@ def answer_is_empty(question_type, answer):
 def _show_chart(png_bytes):
     """Show one chart picture on the page."""
 
-    st.image(png_bytes, use_container_width=True)
+    st.image(png_bytes, width="stretch")
 
 
 def _download(label, png_bytes, file_stem):
@@ -262,43 +355,62 @@ def _download(label, png_bytes, file_stem):
 
 # -------------------- HEADER --------------------
 st.title("FuzzyQuiz")
+generating = st.session_state.generation is not None
+notice = st.session_state.generation_notice
+if notice:
+    level, message = notice
+    if level == "error":
+        st.error(message)
+    else:
+        st.info(message)
 
 
 # -------------------- CREATE QUIZ --------------------
 if st.session_state.page == "setup":
+    if st.session_state.setup_draft is not None:
+        for key, value in st.session_state.setup_draft.items():
+            st.session_state[key] = value
+        if not generating:
+            st.session_state.setup_draft = None
+
     st.subheader("Create a quiz")
+    st.caption("Enter a topic or upload a lesson, then choose your quiz settings.")
 
     source_choice = st.radio(
         "Study material",
         ["Topic", "Upload lesson"],
         horizontal=True,
+        key="setup_source",
+        disabled=generating,
     )
 
     source_text = ""
     source_type = "topic"
+    topic_focus = ""
 
     if source_choice == "Topic":
         topic_col1, topic_col2 = st.columns([1, 1])
         with topic_col1:
             main_topic = st.text_input(
-                "Topic", placeholder="e.g. Python, World War II, Cell Biology"
+                "Topic", placeholder="e.g. Python or cell biology",
+                key="setup_topic", disabled=generating
             )
         with topic_col2:
             subtopic = st.text_input(
-                "Focus / Subtopic (Optional)",
-                placeholder="e.g. Functions & Loops, European Theater, Mitosis",
-                help="Narrowing the topic speeds up generation significantly.",
+                "Focus (optional)",
+                placeholder="e.g. Functions and loops",
+                key="setup_focus",
+                disabled=generating,
             )
-        if main_topic.strip() and subtopic.strip():
-            source_text = f"{main_topic.strip()} (Focus: {subtopic.strip()})"
-        else:
-            source_text = main_topic.strip()
+        source_text = main_topic.strip()
+        topic_focus = subtopic.strip()
     else:
         source_type = "lesson"
         uploaded_file = st.file_uploader(
-            "Choose a lesson file", type=["pdf", "docx", "txt"], max_upload_size=10
+            "Choose a lesson file", type=["pdf", "docx", "txt"],
+            max_upload_size=10, key="setup_lesson", disabled=generating
         )
-        if uploaded_file is not None:
+        if uploaded_file is not None and not generating:
             try:
                 source_text = extract_text(uploaded_file)
                 st.success("Lesson ready")
@@ -310,54 +422,53 @@ if st.session_state.page == "setup":
     question_type_label = st.selectbox(
         "Question type",
         type_labels,
-        help=(
-            "Mixed rotates all four types. A matching question is worth one "
-            "point per pair."
-        ),
+        help="Mixed uses all four question types. Matching earns one point when all pairs are correct.",
+        key="setup_type",
+        disabled=generating,
     )
     question_type = type_to_key(question_type_label)
 
     col1, col2 = st.columns(2)
     with col1:
-        difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"])
+        difficulty = st.selectbox(
+            "Difficulty", ["Easy", "Medium", "Hard"],
+            key="setup_difficulty", disabled=generating,
+        )
     with col2:
         count = st.selectbox(
-            "Questions",
+            "Number of questions",
             [5, 10],
-            help="Total points. A matching question counts its pairs.",
+            key="setup_count", disabled=generating,
         )
 
-    bypass_cache = st.checkbox(
-        "Generate fresh questions (bypass cache)",
-        value=False,
-        help="Check this if you want new questions instead of using the cached quiz.",
+    fresh = st.checkbox(
+        "Generate fresh questions",
+        help="When unchecked, the same settings can reuse a quiz from this session for up to one hour.",
+        key="setup_fresh", disabled=generating,
     )
-
-    if st.button("Generate quiz", type="primary", use_container_width=True):
+    if st.button("Generate quiz", type="primary", width="stretch", disabled=generating):
         if not source_text.strip():
-            st.warning("Enter a topic or upload a valid lesson first.")
+            st.warning("Enter a topic or upload a lesson first.")
         else:
             try:
-                with st.status("Creating quiz with AI...", expanded=True) as status_box:
-                    st.write("Configuring topic, difficulty and question type...")
-                    st.write("Querying local Qwen model...")
-                    questions = get_quiz_questions(
-                        source_text,
-                        difficulty,
-                        count,
-                        source_type=source_type,
-                        question_type=question_type,
-                        bypass_cache=bypass_cache,
-                    )
-                    st.write("Validating questions, answer keys, and options...")
-                    status_box.update(label="Quiz ready!", state="complete", expanded=False)
-                start_quiz(
-                    questions, source_text, source_type, difficulty, count,
-                    question_type,
+                if source_type == "topic":
+                    validate_topic(source_text)
+                    if topic_focus:
+                        validate_topic(topic_focus, focus=True)
+            except InvalidTopicError as error:
+                st.warning(str(error))
+            else:
+                setup_keys = ("setup_source", "setup_topic", "setup_focus",
+                              "setup_type", "setup_difficulty", "setup_count", "setup_fresh")
+                st.session_state.setup_draft = {
+                    key: st.session_state[key] for key in setup_keys if key in st.session_state
+                }
+                begin_generation(
+                    source_text, source_type, difficulty, count, question_type, topic_focus, fresh=fresh,
                 )
-            except Exception as error:
-                st.error(f"Quiz generation failed: {error}")
-                st.caption("Check that Ollama is running and Qwen is installed.")
+
+    if generating:
+        generation_status()
 
 
 # -------------------- TAKE QUIZ --------------------
@@ -370,31 +481,43 @@ elif st.session_state.page == "quiz":
     if st.session_state.question_start is None:
         st.session_state.question_start = time.perf_counter()
 
+    st.subheader(f"Question {index + 1} of {len(questions)}")
     st.caption(
-        f"Round {st.session_state.round_number} · {st.session_state.difficulty} · "
-        f"{label_for_type(current_type)} · "
-        f"Question {index + 1} of {len(questions)}"
+        f"{label_for_type(current_type)} ? {st.session_state.difficulty} ? "
+        f"Round {st.session_state.round_number}"
     )
-    st.progress((index + 1) / len(questions))
-    st.subheader(question["question"])
+    st.progress(index / len(questions))
 
     widget = ANSWER_WIDGETS[current_type]
-
     with st.form(key=f"question_{st.session_state.round_number}_{index}"):
-        answer, _ = widget(question)
-        button_text = "Submit quiz" if index == len(questions) - 1 else "Next question"
+        st.write(question["question"])
+        answer = widget(question)
+        button_text = "Finish quiz" if index == len(questions) - 1 else "Next question"
         submitted = st.form_submit_button(
-            button_text, type="primary", use_container_width=True
+            button_text, type="primary", width="stretch", disabled=st.session_state.restart_pending,
         )
 
     if submitted:
         if answer_is_empty(current_type, answer):
-            st.warning("Answer this question to continue.")
+            message = ("Choose a match for every item." if current_type == MATCHING
+                       else "Enter or select an answer to continue.")
+            st.warning(message)
+        elif current_type == MATCHING and len(set(answer)) != len(answer):
+            st.warning("Use each matching option once.")
         else:
             submit_answer(answer)
 
-    if st.button("Restart quiz"):
-        reset_quiz()
+    if st.session_state.restart_pending:
+        st.warning("Restart this quiz? Your progress in this round will be lost.")
+        keep_col, restart_col = st.columns(2)
+        if keep_col.button("Keep taking quiz", type="primary", width="stretch"):
+            st.session_state.restart_pending = False
+            st.rerun()
+        if restart_col.button("Restart and return to setup", width="stretch"):
+            reset_quiz()
+    elif st.button("Restart quiz"):
+        st.session_state.restart_pending = True
+        st.rerun()
 
 
 # -------------------- RESULTS --------------------
@@ -406,18 +529,31 @@ elif st.session_state.page == "results":
     st.caption(f"Round {st.session_state.round_number}")
 
     col1, col2, col3 = st.columns(3)
-    col1.metric("Score", f"{result['score']}/{result['total_questions']}")
+    col1.metric("Score", f"{result['score']} / {result['total_questions']}")
     col2.metric("Accuracy", f"{result['accuracy']}%")
     col3.metric("Avg. time", f"{result['average_time']}s")
 
-    st.divider()
-    st.subheader("Recommended next difficulty")
-    st.success(fuzzy_result["difficulty"])
+    st.caption("Each question is worth one point. All pairs in a matching question must be correct.")
+    next_difficulty = fuzzy_result["difficulty"]
+    st.info(f"Recommended difficulty for your next quiz: **{next_difficulty}**")
+    next_col, setup_col = st.columns(2)
+    if next_col.button("Generate next quiz", type="primary", width="stretch", disabled=generating):
+        begin_generation(
+            st.session_state.source_text, st.session_state.source_type,
+            next_difficulty, st.session_state.count, st.session_state.question_type,
+            topic_focus=st.session_state.topic_focus,
+            round_number=st.session_state.round_number + 1,
+        )
+    if setup_col.button("Create a new quiz", width="stretch", disabled=generating):
+        reset_quiz()
+    if generating:
+        generation_status()
 
     # ---------- FUZZY WORKING ----------
     if st.button(
-        "Show the fuzzy working",
-        use_container_width=True,
+        "Hide difficulty details" if st.session_state.show_fuzzy else "How was difficulty calculated?",
+        disabled=generating,
+        width="stretch",
         help="See how accuracy and response time produced this recommendation.",
     ):
         st.session_state.show_fuzzy = not st.session_state.get(
@@ -527,7 +663,8 @@ elif st.session_state.page == "results":
         _download("band chart", png, "difficulty-band")
 
         st.caption(
-            "Under 40 is Easy, 40 to 60 is Medium, above 60 is Hard."
+            f"Easy below {steps['band_cutoffs'][0]}. Medium from {steps['band_cutoffs'][0]} "
+            f"to below {steps['band_cutoffs'][1]}. Hard from {steps['band_cutoffs'][1]}."
         )
 
     st.divider()
@@ -537,11 +674,7 @@ elif st.session_state.page == "results":
         question = st.session_state.questions[i - 1]
         question_type = review["type"]
 
-        if question_type == MATCHING:
-            points = f"{review['points']}/{review['max_points']} pairs"
-        else:
-            points = "1/1" if review["is_correct"] else "0/1"
-
+        points = "1/1" if review["is_correct"] else "0/1"
         label = "Correct" if review["is_correct"] else "Incorrect"
 
         with st.expander(
@@ -558,36 +691,3 @@ elif st.session_state.page == "results":
                 st.write(f"- {line}")
 
             st.write(f"Explanation: {review['explanation']}")
-
-    if st.button("Generate next quiz", type="primary", use_container_width=True):
-        next_difficulty = fuzzy_result["difficulty"]
-        try:
-            with st.status(
-                f"Generating Round {st.session_state.round_number + 1} ({next_difficulty})...",
-                expanded=True,
-            ) as status_box:
-                st.write(f"Preparing material for {next_difficulty} difficulty...")
-                st.write("Generating new questions with Qwen...")
-                new_questions = get_quiz_questions(
-                    st.session_state.source_text,
-                    next_difficulty,
-                    st.session_state.count,
-                    source_type=st.session_state.source_type,
-                    question_type=st.session_state.question_type,
-                )
-                st.write("Round questions verified and ready!")
-                status_box.update(label="Next quiz ready!", state="complete", expanded=False)
-            start_quiz(
-                new_questions,
-                st.session_state.source_text,
-                st.session_state.source_type,
-                next_difficulty,
-                st.session_state.count,
-                st.session_state.question_type,
-                st.session_state.round_number + 1,
-            )
-        except Exception as error:
-            st.error(f"Unable to generate the next quiz: {error}")
-
-    if st.button("Create a new quiz", use_container_width=True):
-        reset_quiz()

@@ -17,7 +17,7 @@ import numpy as np
 from fuzzy_engine import (
     accuracy,
     difficulty,
-    output_sets,
+    output_curves,
     response_time,
 )
 
@@ -194,7 +194,7 @@ def rule_chart(steps):
 def clipped_chart(steps):
     """Easy / Medium / Hard shapes cut to the strength their rule fired."""
 
-    term_strength, clipped, _ = output_sets(
+    universe, term_strength, clipped, _ = output_curves(
         steps["accuracy"], steps["capped_time"]
     )
 
@@ -211,7 +211,7 @@ def clipped_chart(steps):
             label=f"{term} (full set)",
         )
         axis.fill_between(
-            difficulty.universe,
+            universe,
             clipped[term],
             color=colour,
             alpha=0.45,
@@ -236,18 +236,18 @@ def aggregation_chart(steps):
     downloaded picture says what input produced it.
     """
 
-    _, _, aggregated = output_sets(steps["accuracy"], steps["capped_time"])
+    universe, _, _, aggregated = output_curves(steps["accuracy"], steps["capped_time"])
 
     figure, axis = plt.subplots(figsize=(7, 4))
 
     axis.fill_between(
-        difficulty.universe,
+        universe,
         aggregated,
         color=FILL_COLOUR,
         alpha=0.45,
         label="Aggregated output area (rule strength)",
     )
-    axis.plot(difficulty.universe, aggregated, FILL_COLOUR, linewidth=2)
+    axis.plot(universe, aggregated, FILL_COLOUR, linewidth=2)
 
     axis.axvline(
         steps["defuzzified"],

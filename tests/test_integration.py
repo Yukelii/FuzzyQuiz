@@ -1,26 +1,21 @@
+import unittest
 
-print("FUZZYQUIZ INTEGRATION TEST")
-print("--------------------------")
+from fuzzy_engine import recommend_difficulty
+from quiz_engine import evaluate_quiz
 
-try:
-    from ai_generator import generate_questions
-    print("[PASS] AI Generator")
 
-    from file_processor import extract_text
-    print("[PASS] File Processor")
+class QuizIntegrationTests(unittest.TestCase):
+    def test_accuracy_and_time_drive_difficulty_after_grading(self):
+        questions = [
+            {"type": "true_false", "question": f"Statement {index}",
+             "answer": True, "explanation": "Sample explanation."}
+            for index in range(5)
+        ]
+        result = evaluate_quiz(questions, [True, False, True, True, True], [5] * 5)
+        self.assertEqual((result["score"], result["accuracy"], result["average_time"]), (4, 80, 5))
+        recommendation = recommend_difficulty(result["accuracy"], result["average_time"])
+        self.assertEqual(recommendation["difficulty"], "Hard")
 
-    from fuzzy_engine import recommend_difficulty
-    print("[PASS] Fuzzy Logic Engine")
 
-    from quiz_engine import evaluate_quiz
-    print("[PASS] Quiz Evaluation Engine")
-
-    import streamlit
-    print("[PASS] Streamlit")
-
-    print("\nAll modules imported successfully!")
-
-except Exception as error:
-    print("\n[FAIL] Integration error:")
-    print(error)
-    raise
+if __name__ == "__main__":
+    unittest.main()

@@ -1,31 +1,26 @@
+import os
+import unittest
 
-from ai_generator import generate_questions
+from ai_generator import QuizReviewError, generate_questions
+from quiz_engine import MULTIPLE_CHOICE
 
-topic = "Python Programming"
-difficulty = "Easy"
-count = 5
 
-print("Generating questions. Please wait...\n")
+@unittest.skipUnless(
+    __name__ == "__main__" or os.getenv("FUZZYQUIZ_LIVE_TESTS") == "1",
+    "Requires a running Ollama model",
+)
+class LiveGeneratorTests(unittest.TestCase):
+    def test_generates_five_multiple_choice_questions(self):
+        settings = ("Python Programming", "Easy", 5)
+        try:
+            questions = generate_questions(*settings, question_type=MULTIPLE_CHOICE)
+        except QuizReviewError as error:
+            questions = generate_questions(*settings, question_type=MULTIPLE_CHOICE, review_feedback=str(error))
+        self.assertEqual(len(questions), 5)
+        for question in questions:
+            self.assertEqual(question["type"], MULTIPLE_CHOICE)
+            self.assertEqual(len(question["options"]), 4)
 
-try:
-    questions = generate_questions(
-        topic,
-        difficulty,
-        count
-    )
 
-    for i, q in enumerate(questions, start=1):
-        print(f"\nQuestion {i}: {q['question']}")
-
-        for j, option in enumerate(q["options"]):
-            letter = chr(65 + j)
-            print(f"{letter}. {option}")
-
-        answer_index = q["answer"]
-        answer_letter = chr(65 + answer_index)
-
-        print(f"Correct Answer: {answer_letter}")
-        print(f"Explanation: {q['explanation']}")
-
-except Exception as error:
-    print("Error:", error)
+if __name__ == "__main__":
+    unittest.main()
